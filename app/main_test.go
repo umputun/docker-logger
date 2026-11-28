@@ -811,7 +811,7 @@ func Test_runEventLoopReplayedEvents(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() {
-			_ = runEventLoop(ctx, &opts, notif.Channel(), notif.Err(), d)
+			_ = runEventLoop(ctx, &opts, notif.Channel(), notif.Err(), &logmocks.LogClientMock{LogsFunc: d.Logs})
 			close(done)
 		}()
 		t.Cleanup(func() {
@@ -918,4 +918,24 @@ func Test_runEventLoopReplayedEvents(t *testing.T) {
 			settled(t, d, "c1")
 		})
 	}
+
+	// the container goes through two more runs before the listing is composed, and the replay delivers
+	// the start of the current run first, then the older start and both older stops
+	t.Run("older start after a newer one on a live entry", func(t *testing.T) {
+		d := newFakeDaemon()
+		d.start("c2")
+		run(t, d, func() []docker.APIContainers {
+			d.stop("c2")  // run 0 ends
+			d.start("c2") // run 1
+			d.stop("c2")
+			d.start("c2") // run 2, the current one
+			return []docker.APIContainers{d.container("c2")}
+		}, func() {
+			assert.Eventually(t, func() bool { return d.following("c2") == 1 }, 5*time.Second, time.Millisecond)
+		}, func(events []*docker.APIEvents) []*docker.APIEvents {
+			// recorded as die(run 0), start(run 1), die(run 1), start(run 2)
+			return []*docker.APIEvents{events[3], events[1], events[2], events[0]}
+		})
+		settled(t, d, "c2")
+	})
 }
