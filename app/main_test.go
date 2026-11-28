@@ -939,3 +939,126 @@ func Test_runEventLoopReplayedEvents(t *testing.T) {
 		settled(t, d, "c2")
 	})
 }
+
+func Test_resumePoints(t *testing.T) {
+	now := time.Now()
+	r := resumePoints{}
+	assert.Zero(t, r.take("c1"), "no point for a container seen for the first time")
+
+	r.keep("removed", now.Add(-2*time.Hour).Unix(), now.Add(-resumeWindow-time.Second))
+	r.keep("quiet", now.Add(-2*time.Hour).Unix(), now) // logged nothing for two hours before its stop
+	r.keep("silent", 0, now)                           // wrote nothing and had no point to start from
+	r.keep("c1", now.Unix(), now)
+	assert.NotContains(t, r, "removed", "a point stored more than the window ago is pruned")
+	assert.NotContains(t, r, "silent", "no point without a line written")
+	assert.Equal(t, now.Add(-2*time.Hour).Unix(), r.take("quiet"), "the window counts from the stop, not the last line")
+	assert.Equal(t, now.Unix(), r.take("c1"))
+	assert.Zero(t, r.take("c1"), "a point is used once")
+}
+
+func Test_runEventLoopResumesAfterRestart(t *testing.T) {
+	// written holds the unix seconds around the first stream's write, and ended is that stream's
+	// context, canceled once the streamer has exited or been closed
+	type written struct {
+		before, after int64
+		ended         context.Context
+	}
+	// run starts the event loop on a mock whose first Logs call writes a line and then ends the way
+	// stopped says, and whose later calls follow until canceled
+	run := func(t *testing.T, stopped bool) (chan<- discovery.Event, *logmocks.LogClientMock, chan written) {
+		t.Helper()
+		first := make(chan written, 1)
+		mockClient := &logmocks.LogClientMock{}
+		mockClient.LogsFunc = func(opts docker.LogsOptions) error {
+			if len(mockClient.LogsCalls()) == 1 {
+				before := time.Now().Unix()
+				_, _ = opts.OutputStream.Write([]byte("first run\n"))
+				first <- written{before: before, after: time.Now().Unix(), ended: opts.Context}
+				if stopped {
+					return nil // the daemon ends the stream, the container stopped
+				}
+			}
+			<-opts.Context.Done()
+			return opts.Context.Err()
+		}
+		opts := cliOpts{FilesLocation: t.TempDir(), EnableFiles: true, MaxFileSize: 1, MaxFilesCount: 10}
+		eventsCh := make(chan discovery.Event, 10)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			_ = runEventLoop(ctx, &opts, eventsCh, make(chan error, 1), mockClient)
+			close(done)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+		return eventsCh, mockClient, first
+	}
+	// readOnFrom checks the second Logs call reads on from the first stream's write instead of the tail
+	readOnFrom := func(t *testing.T, mockClient *logmocks.LogClientMock, w written) {
+		t.Helper()
+		require.Eventually(t, func() bool { return len(mockClient.LogsCalls()) == 2 }, 5*time.Second, time.Millisecond)
+		calls := mockClient.LogsCalls()
+		assert.Equal(t, "10", calls[0].LogsOptions.Tail, "a container seen for the first time gets the tail")
+		assert.Empty(t, calls[1].LogsOptions.Tail)
+		assert.GreaterOrEqual(t, calls[1].LogsOptions.Since, w.before, "reads on from the last line written")
+		assert.LessOrEqual(t, calls[1].LogsOptions.Since, w.after, "reads on from the last line written")
+	}
+	now := time.Now()
+
+	// pastWrite waits for the clock to leave the second of the write, so the stop is handled in a later
+	// second and the resume point can only come from the write itself
+	pastWrite := func(t *testing.T, w written) {
+		t.Helper()
+		require.Eventually(t, func() bool { return time.Now().Unix() > w.after }, 2*time.Second, 10*time.Millisecond)
+	}
+
+	t.Run("start after a stop", func(t *testing.T) {
+		eventsCh, mockClient, first := run(t, false)
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now}
+		w := <-first
+		pastWrite(t, w)
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: false, TS: now.Add(time.Second)}
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now.Add(2 * time.Second)}
+		readOnFrom(t, mockClient, w)
+	})
+
+	t.Run("start replacing an exited streamer", func(t *testing.T) {
+		eventsCh, mockClient, first := run(t, true)
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now}
+		w := <-first
+		<-w.ended.Done() // the streamer has exited on its own, so the next start replaces it
+		pastWrite(t, w)
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now.Add(2 * time.Second)}
+		readOnFrom(t, mockClient, w)
+	})
+
+	t.Run("start after a stop of a stream that wrote nothing", func(t *testing.T) {
+		mockClient := &logmocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
+			<-opts.Context.Done()
+			return opts.Context.Err()
+		}}
+		opts := cliOpts{FilesLocation: t.TempDir(), EnableFiles: true, MaxFileSize: 1, MaxFilesCount: 10}
+		eventsCh := make(chan discovery.Event, 10)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			_ = runEventLoop(ctx, &opts, eventsCh, make(chan error, 1), mockClient)
+			close(done)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now}
+		require.Eventually(t, func() bool { return len(mockClient.LogsCalls()) == 1 }, 5*time.Second, time.Millisecond)
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: false, TS: now.Add(time.Second)}
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now.Add(2 * time.Second)}
+		require.Eventually(t, func() bool { return len(mockClient.LogsCalls()) == 2 }, 5*time.Second, time.Millisecond)
+		second := mockClient.LogsCalls()[1].LogsOptions
+		assert.Equal(t, "10", second.Tail, "nothing to read on from, so the tail as before")
+		assert.Zero(t, second.Since)
+	})
+}

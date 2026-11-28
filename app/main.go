@@ -45,6 +45,40 @@ type cliOpts struct {
 
 var revision = "unknown"
 
+// resumeWindow is how long a resume point is kept after the stop that stored it
+const resumeWindow = time.Hour
+
+// resumePoints keeps, by container ID, the unix second of the last line written by a closed streamer,
+// so the container's next start reads on from there instead of the last 10 lines. A removed container
+// sends no event that tells it apart from a stopped one, so storing a point prunes the ones stored more
+// than resumeWindow ago.
+type resumePoints map[string]resumePoint
+
+type resumePoint struct {
+	since int64     // unix seconds of the last line written
+	kept  time.Time // when the point was stored
+}
+
+// keep stores the point for id, unless the streamer wrote nothing and had no point to start from,
+// and prunes the points stored more than resumeWindow ago
+func (r resumePoints) keep(id string, lastWrite int64, now time.Time) {
+	for k, v := range r {
+		if now.Sub(v.kept) > resumeWindow {
+			delete(r, k)
+		}
+	}
+	if lastWrite != 0 {
+		r[id] = resumePoint{since: lastWrite, kept: now}
+	}
+}
+
+// take returns the point for id, or zero if there is none, and forgets it
+func (r resumePoints) take(id string) int64 {
+	p := r[id]
+	delete(r, id)
+	return p.since
+}
+
 func main() {
 	fmt.Printf("docker-logger %s\n", revision)
 
@@ -135,6 +169,7 @@ func runEventLoop(ctx context.Context, opts *cliOpts, eventsCh <-chan discovery.
 		started time.Time
 	}
 	logStreams := map[string]*logStream{}
+	resume := resumePoints{}
 
 	// new/started container detected
 	procStart := func(event discovery.Event) {
@@ -152,6 +187,7 @@ func runEventLoop(ctx context.Context, opts *cliOpts, eventsCh <-chan discovery.
 			log.Printf("[DEBUG] replace exited streamer for %+v", event)
 			closeStreamer(s.ls, s.ls.ContainerName, opts.MixErr)
 			delete(logStreams, event.ContainerID)
+			resume.keep(event.ContainerID, s.ls.LastWrite(), time.Now())
 		}
 
 		logWriter, errWriter, err := makeLogWriters(opts, event.ContainerName, event.Group)
@@ -165,6 +201,7 @@ func runEventLoop(ctx context.Context, opts *cliOpts, eventsCh <-chan discovery.
 			ContainerName: event.ContainerName,
 			LogWriter:     logWriter,
 			ErrWriter:     errWriter,
+			Since:         resume.take(event.ContainerID),
 		}
 		ls.Go(ctx)
 		logStreams[event.ContainerID] = &logStream{ls: ls, started: event.TS}
@@ -191,6 +228,7 @@ func runEventLoop(ctx context.Context, opts *cliOpts, eventsCh <-chan discovery.
 		log.Printf("[DEBUG] close loggers for %+v", event)
 		closeStreamer(s.ls, event.ContainerName, opts.MixErr)
 		delete(logStreams, event.ContainerID)
+		resume.keep(event.ContainerID, s.ls.LastWrite(), time.Now())
 		log.Printf("[DEBUG] streaming for %d containers", len(logStreams))
 	}
 
