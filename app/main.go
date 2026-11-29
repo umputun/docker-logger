@@ -52,9 +52,9 @@ const resumeWindow = time.Hour
 const stopDrainWait = time.Second
 
 // resumePoints keeps, by container ID, the unix second of the last line written by a closed streamer,
-// so the container's next start reads on from there instead of the last 10 lines. A removed container
-// sends no event that tells it apart from a stopped one, so storing a point prunes the ones stored more
-// than resumeWindow ago.
+// so the container's next start reads on from there instead of the last 10 lines. Discovery reports a
+// removed container's destroy as a plain stop, so storing a point prunes the ones stored more than
+// resumeWindow ago.
 type resumePoints map[string]resumePoint
 
 type resumePoint struct {
@@ -178,7 +178,7 @@ func runEventLoop(ctx context.Context, opts *cliOpts, eventsCh <-chan discovery.
 	procStart := func(event discovery.Event) {
 		s, found := logStreams[event.ContainerID]
 		if found && !s.ls.Exited() {
-			// the streamer follows the current run, so a later start is that run's own
+			// a running streamer is taken to follow the latest run, so a newer start only advances its stamp
 			if event.TS.After(s.started) {
 				s.started = event.TS
 			}
