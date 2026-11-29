@@ -956,6 +956,50 @@ func Test_resumePoints(t *testing.T) {
 	assert.Zero(t, r.take("c1"), "a point is used once")
 }
 
+func Test_runEventLoopStopKeepsShortRunOutput(t *testing.T) {
+	mockClient := &logmocks.LogClientMock{}
+	mockClient.LogsFunc = func(opts docker.LogsOptions) error {
+		if opts.Container != "c1" {
+			<-opts.Context.Done()
+			return opts.Context.Err()
+		}
+		select {
+		case <-opts.Context.Done():
+			return opts.Context.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+		_, _ = opts.OutputStream.Write([]byte("job output\n"))
+		return nil
+	}
+	tmpDir := t.TempDir()
+	opts := cliOpts{FilesLocation: tmpDir, EnableFiles: true, MaxFileSize: 1, MaxFilesCount: 10}
+	eventsCh := make(chan discovery.Event, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = runEventLoop(ctx, &opts, eventsCh, make(chan error, 1), mockClient)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	now := time.Now()
+	eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "job", Status: true, TS: now}
+	eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "job", Status: false, TS: now.Add(time.Millisecond)}
+	eventsCh <- discovery.Event{ContainerID: "c2", ContainerName: "sentinel", Status: true, TS: now}
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(mockClient.LogsCalls(), func(c struct{ LogsOptions docker.LogsOptions }) bool {
+			return c.LogsOptions.Container == "c2"
+		})
+	}, 5*time.Second, time.Millisecond)
+
+	data, err := os.ReadFile(filepath.Join(tmpDir, "job.log")) //nolint:gosec // test file path
+	require.NoError(t, err, "the stopped run's output reaches the log")
+	assert.Equal(t, "job output\n", string(data))
+}
+
 func Test_runEventLoopResumesAfterRestart(t *testing.T) {
 	// written holds the unix seconds around the first stream's write, and ended is that stream's
 	// context, canceled once the streamer has exited or been closed

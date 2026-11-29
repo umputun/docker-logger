@@ -200,9 +200,17 @@ func (l *LogStreamer) exit() {
 }
 
 // LastWrite returns unix seconds of the last line written, or Since if nothing was written, or zero
-// if neither. Call it after Wait or Close returns.
+// if neither. It is final once Wait or Close returns.
 func (l *LogStreamer) LastWrite() int64 {
 	return l.lastWrite.Load()
+}
+
+// WaitExit waits up to timeout for the stream goroutine to exit, returning as soon as it does
+func (l *LogStreamer) WaitExit(timeout time.Duration) {
+	select {
+	case <-l.done:
+	case <-time.After(timeout):
+	}
 }
 
 // Exited tells, without blocking, whether the stream goroutine has exited, as Wait would see it.

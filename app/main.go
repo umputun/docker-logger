@@ -45,8 +45,11 @@ type cliOpts struct {
 
 var revision = "unknown"
 
-// resumeWindow is how long a resume point is kept after the stop that stored it
+// resumeWindow is the age after which a stored resume point is pruned by the next one stored
 const resumeWindow = time.Hour
+
+// stopDrainWait is how long a stop waits for a stream that has written nothing to end by itself
+const stopDrainWait = time.Second
 
 // resumePoints keeps, by container ID, the unix second of the last line written by a closed streamer,
 // so the container's next start reads on from there instead of the last 10 lines. A removed container
@@ -227,6 +230,11 @@ func runEventLoop(ctx context.Context, opts *cliOpts, eventsCh <-chan discovery.
 
 		log.Printf("[DEBUG] close loggers for %+v", event)
 		live := !s.ls.Exited()
+		if live && s.ls.LastWrite() == s.ls.Since {
+			// nothing delivered yet: the daemon ends a stopped container's stream once it has sent the
+			// rest of the log, so closing at once would lose all of a short-lived run's output
+			s.ls.WaitExit(stopDrainWait)
+		}
 		closeStreamer(s.ls, event.ContainerName, opts.MixErr)
 		delete(logStreams, event.ContainerID)
 		point := s.ls.LastWrite()

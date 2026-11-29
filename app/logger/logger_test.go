@@ -486,6 +486,31 @@ func TestLogStreamer_Exited(t *testing.T) {
 	})
 }
 
+func TestLogStreamer_WaitExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ended := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
+			time.Sleep(100 * time.Millisecond)
+			return nil
+		}}
+		l := (&LogStreamer{ContainerID: "test_id", ContainerName: "test_name", DockerClient: ended}).Go(t.Context())
+		start := time.Now()
+		l.WaitExit(time.Second)
+		assert.Equal(t, 100*time.Millisecond, time.Since(start), "returns once the stream ends")
+		assert.True(t, l.Exited())
+
+		following := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
+			<-opts.Context.Done()
+			return opts.Context.Err()
+		}}
+		l = (&LogStreamer{ContainerID: "test_id", ContainerName: "test_name", DockerClient: following}).Go(t.Context())
+		start = time.Now()
+		l.WaitExit(time.Second)
+		assert.Equal(t, time.Second, time.Since(start), "gives up after the timeout")
+		assert.False(t, l.Exited())
+		l.Close()
+	})
+}
+
 func TestLogStreamer_ContextReleasedAfterExit(t *testing.T) {
 	mock := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
 		return nil // the daemon ends the stream, the container stopped
