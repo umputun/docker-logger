@@ -21,6 +21,11 @@ const (
 	maxReopenDelay = 30 * time.Second
 )
 
+// sinceTail caps a stream started from Since. With an empty Tail the daemon decodes the whole log
+// up to Since, the json-file driver keeping no index by time, so a restart of a container with a
+// large log would read all of it. Lines from Since beyond the last sinceTail are not read.
+const sinceTail = "5000"
+
 // LogClient wraps DockerClient with the minimal interface
 type LogClient interface {
 	Logs(docker.LogsOptions) error
@@ -35,7 +40,8 @@ type LogStreamer struct {
 	LogWriter io.WriteCloser
 	ErrWriter io.WriteCloser
 
-	// Since, unix seconds, starts the stream from that second instead of the last 10 lines
+	// Since, unix seconds, starts the stream from that second, at most the last 5000 lines of it,
+	// instead of the last 10 lines
 	Since int64
 
 	ctx       context.Context // nolint:containedctx
@@ -87,7 +93,7 @@ func (l *LogStreamer) stream() error {
 		Context:           l.ctx,
 	}
 	if l.Since > 0 {
-		logOpts.Tail, logOpts.Since = "", l.Since
+		logOpts.Tail, logOpts.Since = sinceTail, l.Since
 	}
 
 	delay := minReopenDelay

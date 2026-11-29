@@ -518,7 +518,7 @@ func TestLogStreamer_StartsFromSince(t *testing.T) {
 	require.Eventually(t, func() bool { return len(mock.LogsCalls()) == 1 }, 5*time.Second, time.Millisecond)
 	l.Close()
 	opts := mock.LogsCalls()[0].LogsOptions
-	assert.Empty(t, opts.Tail, "a stream started from Since reads no tail")
+	assert.Equal(t, "5000", opts.Tail, "a stream started from Since caps how far back the daemon reads")
 	assert.EqualValues(t, 1700000000, opts.Since)
 }
 

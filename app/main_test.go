@@ -1001,7 +1001,7 @@ func Test_runEventLoopResumesAfterRestart(t *testing.T) {
 		require.Eventually(t, func() bool { return len(mockClient.LogsCalls()) == 2 }, 5*time.Second, time.Millisecond)
 		calls := mockClient.LogsCalls()
 		assert.Equal(t, "10", calls[0].LogsOptions.Tail, "a container seen for the first time gets the tail")
-		assert.Empty(t, calls[1].LogsOptions.Tail)
+		assert.Equal(t, "5000", calls[1].LogsOptions.Tail)
 		assert.GreaterOrEqual(t, calls[1].LogsOptions.Since, w.before, "reads on from the last line written")
 		assert.LessOrEqual(t, calls[1].LogsOptions.Since, w.after, "reads on from the last line written")
 	}
