@@ -51,27 +51,26 @@ const resumeWindow = time.Hour
 // stopDrainWait is how long a stop waits for a stream that has written nothing to end by itself
 const stopDrainWait = time.Second
 
-// resumePoints keeps, by container ID, the unix second of the last line written by a closed streamer,
-// so the container's next start reads on from there instead of the last 10 lines. Discovery reports a
-// removed container's destroy as a plain stop, so storing a point prunes the ones stored more than
-// resumeWindow ago.
+// resumePoints keeps, by container ID, the unix second the container's next start reads on from instead
+// of the last 10 lines: the last line written by a closed streamer, or the stop's second for one a stop
+// closed before it had delivered anything. Discovery reports a removed container's destroy as a plain
+// stop, so storing a point prunes the ones stored more than resumeWindow ago.
 type resumePoints map[string]resumePoint
 
 type resumePoint struct {
-	since int64     // unix seconds of the last line written
+	since int64     // unix seconds to read on from
 	kept  time.Time // when the point was stored
 }
 
-// keep stores the point for id, unless the streamer wrote nothing and had no point to start from,
-// and prunes the points stored more than resumeWindow ago
-func (r resumePoints) keep(id string, lastWrite int64, now time.Time) {
+// keep stores the point for id unless it is zero, and prunes the points stored more than resumeWindow ago
+func (r resumePoints) keep(id string, since int64, now time.Time) {
 	for k, v := range r {
 		if now.Sub(v.kept) > resumeWindow {
 			delete(r, k)
 		}
 	}
-	if lastWrite != 0 {
-		r[id] = resumePoint{since: lastWrite, kept: now}
+	if since != 0 {
+		r[id] = resumePoint{since: since, kept: now}
 	}
 }
 
@@ -229,19 +228,23 @@ func runEventLoop(ctx context.Context, opts *cliOpts, eventsCh <-chan discovery.
 		}
 
 		log.Printf("[DEBUG] close loggers for %+v", event)
-		live := !s.ls.Exited()
-		if live && s.ls.LastWrite() == s.ls.Since {
+		wroteBefore := s.ls.Wrote()
+		if !wroteBefore && !s.ls.Exited() {
 			// nothing delivered yet: the daemon ends a stopped container's stream once it has sent the
 			// rest of the log, so closing at once would lose all of a short-lived run's output
 			s.ls.WaitExit(stopDrainWait)
 		}
+		closedLive := !s.ls.Exited()
 		closeStreamer(s.ls, event.ContainerName, opts.MixErr)
 		delete(logStreams, event.ContainerID)
 		point := s.ls.LastWrite()
-		if point == 0 && live {
-			// closed before its first line, as a replayed stop can do at startup: the next run starts
-			// after this stop, so its lines are read from the stop's second rather than lost past the tail
+		if !wroteBefore && closedLive {
+			// still following a run that began after this stop, as a replayed stop finds at startup:
+			// read it from the stop or the earlier point the stream started at, not the drain's lines
 			point = event.TS.Unix()
+			if s.ls.Since > 0 {
+				point = s.ls.Since
+			}
 		}
 		resume.keep(event.ContainerID, point, time.Now())
 		log.Printf("[DEBUG] streaming for %d containers", len(logStreams))

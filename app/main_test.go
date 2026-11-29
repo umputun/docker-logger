@@ -1107,6 +1107,70 @@ func Test_runEventLoopResumesAfterRestart(t *testing.T) {
 		assert.Equal(t, stopped.Unix(), second.Since, "reads on from the stop, which precedes the attach")
 	})
 
+	// startLoop runs the event loop on mockClient and stops it when the subtest ends
+	startLoop := func(t *testing.T, mockClient *logmocks.LogClientMock) chan<- discovery.Event {
+		t.Helper()
+		opts := cliOpts{FilesLocation: t.TempDir(), EnableFiles: true, MaxFileSize: 1, MaxFilesCount: 10}
+		eventsCh := make(chan discovery.Event, 10)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			_ = runEventLoop(ctx, &opts, eventsCh, make(chan error, 1), mockClient)
+			close(done)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+		return eventsCh
+	}
+
+	t.Run("stop of a stream that has written closes it at once", func(t *testing.T) {
+		eventsCh, mockClient, first := run(t, false)
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now}
+		<-first
+		stoppedAt := time.Now()
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: false, TS: now.Add(time.Second)}
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now.Add(2 * time.Second)}
+		require.Eventually(t, func() bool { return len(mockClient.LogsCalls()) == 2 }, 5*time.Second, time.Millisecond)
+		assert.Less(t, time.Since(stoppedAt), stopDrainWait/2, "no drain for a stream that has written")
+	})
+
+	t.Run("stop of an exited stream that wrote nothing leaves no point", func(t *testing.T) {
+		mockClient := &logmocks.LogClientMock{LogsFunc: func(docker.LogsOptions) error { return nil }}
+		eventsCh := startLoop(t, mockClient)
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now}
+		require.Eventually(t, func() bool {
+			calls := mockClient.LogsCalls()
+			return len(calls) == 1 && calls[0].LogsOptions.Context.Err() != nil
+		}, 5*time.Second, time.Millisecond)
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: false, TS: now.Add(time.Second)}
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now.Add(2 * time.Second)}
+		require.Eventually(t, func() bool { return len(mockClient.LogsCalls()) == 2 }, 5*time.Second, time.Millisecond)
+		second := mockClient.LogsCalls()[1].LogsOptions
+		assert.Equal(t, "10", second.Tail)
+		assert.Zero(t, second.Since)
+	})
+
+	t.Run("stop of a live stream that writes only during the drain reads on from the stop", func(t *testing.T) {
+		mockClient := &logmocks.LogClientMock{}
+		mockClient.LogsFunc = func(opts docker.LogsOptions) error {
+			if len(mockClient.LogsCalls()) == 1 {
+				time.Sleep(100 * time.Millisecond)
+				_, _ = opts.OutputStream.Write([]byte("newer run's tail\n"))
+			}
+			<-opts.Context.Done()
+			return opts.Context.Err()
+		}
+		eventsCh := startLoop(t, mockClient)
+		stopped := now.Add(-2 * time.Second)
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now.Add(-3 * time.Second)}
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: false, TS: stopped}
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now.Add(-time.Second)}
+		require.Eventually(t, func() bool { return len(mockClient.LogsCalls()) == 2 }, 5*time.Second, time.Millisecond)
+		assert.Equal(t, stopped.Unix(), mockClient.LogsCalls()[1].LogsOptions.Since)
+	})
+
 	t.Run("start replacing an exited streamer that wrote nothing", func(t *testing.T) {
 		mockClient := &logmocks.LogClientMock{LogsFunc: func(docker.LogsOptions) error { return nil }}
 		opts := cliOpts{FilesLocation: t.TempDir(), EnableFiles: true, MaxFileSize: 1, MaxFilesCount: 10}
