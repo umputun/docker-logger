@@ -226,9 +226,16 @@ func runEventLoop(ctx context.Context, opts *cliOpts, eventsCh <-chan discovery.
 		}
 
 		log.Printf("[DEBUG] close loggers for %+v", event)
+		live := !s.ls.Exited()
 		closeStreamer(s.ls, event.ContainerName, opts.MixErr)
 		delete(logStreams, event.ContainerID)
-		resume.keep(event.ContainerID, s.ls.LastWrite(), time.Now())
+		point := s.ls.LastWrite()
+		if point == 0 && live {
+			// closed before its first line, as a replayed stop can do at startup: the next run starts
+			// after this stop, so its lines are read from the stop's second rather than lost past the tail
+			point = event.TS.Unix()
+		}
+		resume.keep(event.ContainerID, point, time.Now())
 		log.Printf("[DEBUG] streaming for %d containers", len(logStreams))
 	}
 

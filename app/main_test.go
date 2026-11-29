@@ -1034,7 +1034,7 @@ func Test_runEventLoopResumesAfterRestart(t *testing.T) {
 		readOnFrom(t, mockClient, w)
 	})
 
-	t.Run("start after a stop of a stream that wrote nothing", func(t *testing.T) {
+	t.Run("start after a stop of a live stream that wrote nothing", func(t *testing.T) {
 		mockClient := &logmocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
 			<-opts.Context.Done()
 			return opts.Context.Err()
@@ -1052,10 +1052,37 @@ func Test_runEventLoopResumesAfterRestart(t *testing.T) {
 			<-done
 		}()
 
+		stopped := now.Add(-2 * time.Second)
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now.Add(-3 * time.Second)}
+		require.Eventually(t, func() bool { return len(mockClient.LogsCalls()) == 1 }, 5*time.Second, time.Millisecond)
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: false, TS: stopped}
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now.Add(-time.Second)}
+		require.Eventually(t, func() bool { return len(mockClient.LogsCalls()) == 2 }, 5*time.Second, time.Millisecond)
+		second := mockClient.LogsCalls()[1].LogsOptions
+		assert.Equal(t, "5000", second.Tail)
+		assert.Equal(t, stopped.Unix(), second.Since, "reads on from the stop, which precedes the attach")
+	})
+
+	t.Run("start replacing an exited streamer that wrote nothing", func(t *testing.T) {
+		mockClient := &logmocks.LogClientMock{LogsFunc: func(docker.LogsOptions) error { return nil }}
+		opts := cliOpts{FilesLocation: t.TempDir(), EnableFiles: true, MaxFileSize: 1, MaxFilesCount: 10}
+		eventsCh := make(chan discovery.Event, 10)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			_ = runEventLoop(ctx, &opts, eventsCh, make(chan error, 1), mockClient)
+			close(done)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
 		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now}
 		require.Eventually(t, func() bool { return len(mockClient.LogsCalls()) == 1 }, 5*time.Second, time.Millisecond)
-		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: false, TS: now.Add(time.Second)}
-		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now.Add(2 * time.Second)}
+		require.Eventually(t, func() bool { return mockClient.LogsCalls()[0].LogsOptions.Context.Err() != nil },
+			5*time.Second, time.Millisecond)
+		eventsCh <- discovery.Event{ContainerID: "c1", ContainerName: "test1", Status: true, TS: now.Add(time.Second)}
 		require.Eventually(t, func() bool { return len(mockClient.LogsCalls()) == 2 }, 5*time.Second, time.Millisecond)
 		second := mockClient.LogsCalls()[1].LogsOptions
 		assert.Equal(t, "10", second.Tail, "nothing to read on from, so the tail as before")
