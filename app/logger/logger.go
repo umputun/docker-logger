@@ -35,10 +35,14 @@ type LogStreamer struct {
 	LogWriter io.WriteCloser
 	ErrWriter io.WriteCloser
 
-	ctx    context.Context // nolint:containedctx
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    atomic.Value
+	// Since, unix seconds, starts the stream from that second instead of the last 10 lines
+	Since int64
+
+	ctx       context.Context // nolint:containedctx
+	cancel    context.CancelFunc
+	done      chan struct{}
+	err       atomic.Value
+	lastWrite atomic.Int64 // unix seconds of the last line written, Since until then, zero without either
 }
 
 // Go starts log streaming in a goroutine. It attaches to the container's log stream
@@ -52,7 +56,7 @@ func (l *LogStreamer) Go(ctx context.Context) *LogStreamer {
 	l.done = make(chan struct{})
 
 	go func() {
-		defer close(l.done)
+		defer l.exit()
 		if err := l.stream(); err != nil {
 			l.err.Store(err)
 			log.Printf("[WARN] stream from %s terminated with error %v", l.ContainerID, err)
@@ -68,20 +72,22 @@ func (l *LogStreamer) Go(ctx context.Context) *LogStreamer {
 // stops, the context is canceled, the daemon refuses the request, or the stream is a raw TTY one.
 // Any other error is retried.
 func (l *LogStreamer) stream() error {
-	// unix seconds of the last line written, or of the start if nothing is written yet
-	var lastWrite atomic.Int64
-	lastWrite.Store(time.Now().Unix())
+	l.lastWrite.Store(l.Since)
+	startedAt := time.Now().Unix()
 
 	logOpts := docker.LogsOptions{
 		Container:         l.ContainerID,
-		OutputStream:      l.trackWrites(l.LogWriter, &lastWrite), // logs writer for stdout
-		ErrorStream:       l.trackWrites(l.ErrWriter, &lastWrite), // err writer for stderr
+		OutputStream:      l.trackWrites(l.LogWriter, &l.lastWrite), // logs writer for stdout
+		ErrorStream:       l.trackWrites(l.ErrWriter, &l.lastWrite), // err writer for stderr
 		Tail:              "10",
 		Follow:            true,
 		Stdout:            true,
 		Stderr:            true,
 		InactivityTimeout: time.Hour * 10000,
 		Context:           l.ctx,
+	}
+	if l.Since > 0 {
+		logOpts.Tail, logOpts.Since = "", l.Since
 	}
 
 	delay := minReopenDelay
@@ -112,7 +118,10 @@ func (l *LogStreamer) stream() error {
 		// by each line's own timestamp, so lines stamped earlier but undelivered at the drop are skipped.
 		// an empty Tail also works around https://github.com/moby/moby/issues/35370 with an empty log
 		logOpts.Tail = ""
-		logOpts.Since = lastWrite.Load()
+		logOpts.Since = l.lastWrite.Load()
+		if logOpts.Since == 0 {
+			logOpts.Since = startedAt // nothing written and no Since, so from the stream's start
+		}
 	}
 }
 
@@ -175,4 +184,28 @@ func (l *LogStreamer) Close() {
 // or was canceled by Close or the parent context.
 func (l *LogStreamer) Wait() {
 	<-l.done
+}
+
+// exit marks the stream goroutine as exited and then releases its context, so whoever sees the
+// context canceled by a stream that ended by itself also sees Exited report true
+func (l *LogStreamer) exit() {
+	close(l.done)
+	l.cancel()
+}
+
+// LastWrite returns unix seconds of the last line written, or Since if nothing was written, or zero
+// if neither. Call it after Wait or Close returns.
+func (l *LogStreamer) LastWrite() int64 {
+	return l.lastWrite.Load()
+}
+
+// Exited tells, without blocking, whether the stream goroutine has exited, as Wait would see it.
+// A stream waiting to be reopened has not exited.
+func (l *LogStreamer) Exited() bool {
+	select {
+	case <-l.done:
+		return true
+	default:
+		return false
+	}
 }

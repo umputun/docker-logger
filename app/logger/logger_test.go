@@ -458,3 +458,134 @@ func (w *eventWriter) events() []string {
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+func TestLogStreamer_Exited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stop := make(chan struct{})
+		var calls atomic.Int32
+		mock := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
+			if calls.Add(1) == 1 {
+				return errors.New("connection reset") // dropped, reopened after a delay
+			}
+			<-stop
+			return nil
+		}}
+
+		l := (&LogStreamer{ContainerID: "test_id", ContainerName: "test_name", DockerClient: mock}).Go(t.Context())
+		synctest.Wait()
+		assert.False(t, l.Exited(), "a stream waiting to be reopened has not exited")
+
+		time.Sleep(minReopenDelay)
+		synctest.Wait()
+		assert.False(t, l.Exited(), "a reopened stream has not exited")
+		assert.EqualValues(t, 2, calls.Load())
+
+		close(stop)
+		synctest.Wait()
+		assert.True(t, l.Exited(), "a stream the daemon ended has exited")
+	})
+}
+
+func TestLogStreamer_ContextReleasedAfterExit(t *testing.T) {
+	mock := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
+		return nil // the daemon ends the stream, the container stopped
+	}}
+
+	l := (&LogStreamer{ContainerID: "test_id", ContainerName: "test_name", DockerClient: mock}).Go(t.Context())
+	select {
+	case <-l.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("context of a stream that ended by itself should be released")
+	}
+	assert.True(t, l.Exited())
+}
+
+func TestLogStreamer_ExitReleasesContextAfterDone(t *testing.T) {
+	var exitedAtCancel bool
+	l := &LogStreamer{done: make(chan struct{})}
+	l.cancel = func() { exitedAtCancel = l.Exited() }
+	l.exit()
+	assert.True(t, exitedAtCancel, "the context is released only after the stream goroutine is marked exited")
+}
+
+func TestLogStreamer_StartsFromSince(t *testing.T) {
+	mock := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
+		<-opts.Context.Done()
+		return opts.Context.Err()
+	}}
+
+	l := (&LogStreamer{ContainerID: "test_id", ContainerName: "test_name", DockerClient: mock, Since: 1700000000}).Go(t.Context())
+	require.Eventually(t, func() bool { return len(mock.LogsCalls()) == 1 }, 5*time.Second, time.Millisecond)
+	l.Close()
+	opts := mock.LogsCalls()[0].LogsOptions
+	assert.Empty(t, opts.Tail, "a stream started from Since reads no tail")
+	assert.EqualValues(t, 1700000000, opts.Since)
+}
+
+func TestLogStreamer_LastWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		since int64
+	}{{"no since", 0}, {"since", 1700000000}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := time.Now().Unix()
+				mock := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
+					time.Sleep(time.Minute)
+					_, _ = opts.OutputStream.Write([]byte("line\n"))
+					time.Sleep(time.Minute)
+					return nil // the daemon ends the stream, the container stopped
+				}}
+
+				l := (&LogStreamer{ContainerID: "test_id", ContainerName: "test_name", DockerClient: mock,
+					LogWriter: nopWriteCloser{io.Discard}, Since: tc.since}).Go(t.Context())
+				synctest.Wait()
+				assert.Equal(t, tc.since, l.LastWrite(), "nothing written yet, the point the stream started from")
+				l.Wait()
+				assert.Equal(t, started+60, l.LastWrite(), "the second of the last line written")
+			})
+		})
+	}
+}
+
+func TestLogStreamer_ReopenBeforeAnyWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		since     int64
+		wantSince func(started int64) int64
+	}{
+		{"no since, from the stream's start", 0, func(started int64) int64 { return started }},
+		{"since, from it", 1700000000, func(int64) int64 { return 1700000000 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := time.Now().Unix()
+				mock := &mocks.LogClientMock{}
+				mock.LogsFunc = func(opts docker.LogsOptions) error {
+					if len(mock.LogsCalls()) == 1 {
+						return errors.New("connection reset") // dropped before any output
+					}
+					return nil
+				}
+				l := (&LogStreamer{ContainerID: "test_id", ContainerName: "test_name", DockerClient: mock, Since: tc.since}).Go(t.Context())
+				l.Wait()
+				require.Len(t, mock.LogsCalls(), 2)
+				assert.Empty(t, mock.LogsCalls()[1].LogsOptions.Tail)
+				assert.Equal(t, tc.wantSince(started), mock.LogsCalls()[1].LogsOptions.Since)
+			})
+		})
+	}
+}
+
+func TestLogStreamer_LastWriteAfterCloseWithoutWrites(t *testing.T) {
+	for _, since := range []int64{0, 1700000000} {
+		mock := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
+			<-opts.Context.Done()
+			return opts.Context.Err()
+		}}
+		l := (&LogStreamer{ContainerID: "test_id", ContainerName: "test_name", DockerClient: mock, Since: since}).Go(t.Context())
+		require.Eventually(t, func() bool { return len(mock.LogsCalls()) == 1 }, 5*time.Second, time.Millisecond)
+		l.Close()
+		assert.Equal(t, since, l.LastWrite(), "a stream closed before any write passes on the point it started from")
+	}
+}
