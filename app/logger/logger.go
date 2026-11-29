@@ -21,6 +21,11 @@ const (
 	maxReopenDelay = 30 * time.Second
 )
 
+// sinceTail caps a stream started from Since. With an empty Tail the daemon decodes the whole log
+// up to Since, the json-file driver keeping no index by time, so a restart of a container with a
+// large log would read all of it. Lines from Since beyond the last sinceTail are not read.
+const sinceTail = "5000"
+
 // LogClient wraps DockerClient with the minimal interface
 type LogClient interface {
 	Logs(docker.LogsOptions) error
@@ -35,7 +40,8 @@ type LogStreamer struct {
 	LogWriter io.WriteCloser
 	ErrWriter io.WriteCloser
 
-	// Since, unix seconds, starts the stream from that second instead of the last 10 lines
+	// Since, unix seconds, starts the stream from that second, at most the last 5000 lines of it,
+	// instead of the last 10 lines
 	Since int64
 
 	ctx       context.Context // nolint:containedctx
@@ -43,6 +49,7 @@ type LogStreamer struct {
 	done      chan struct{}
 	err       atomic.Value
 	lastWrite atomic.Int64 // unix seconds of the last line written, Since until then, zero without either
+	wrote     atomic.Bool  // a line was written
 }
 
 // Go starts log streaming in a goroutine. It attaches to the container's log stream
@@ -54,6 +61,7 @@ func (l *LogStreamer) Go(ctx context.Context) *LogStreamer {
 	log.Printf("[INFO] start log streamer for %s", l.ContainerName)
 	l.ctx, l.cancel = context.WithCancel(ctx)
 	l.done = make(chan struct{})
+	l.lastWrite.Store(l.Since)
 
 	go func() {
 		defer l.exit()
@@ -72,7 +80,6 @@ func (l *LogStreamer) Go(ctx context.Context) *LogStreamer {
 // stops, the context is canceled, the daemon refuses the request, or the stream is a raw TTY one.
 // Any other error is retried.
 func (l *LogStreamer) stream() error {
-	l.lastWrite.Store(l.Since)
 	startedAt := time.Now().Unix()
 
 	logOpts := docker.LogsOptions{
@@ -87,7 +94,7 @@ func (l *LogStreamer) stream() error {
 		Context:           l.ctx,
 	}
 	if l.Since > 0 {
-		logOpts.Tail, logOpts.Since = "", l.Since
+		logOpts.Tail, logOpts.Since = sinceTail, l.Since
 	}
 
 	delay := minReopenDelay
@@ -140,17 +147,19 @@ func (l *LogStreamer) reopenable(err error) bool {
 	return !strings.HasPrefix(err.Error(), "unrecognized stream:")
 }
 
-// trackWrites wraps w to store the time of each successful write in last. A nil w stays nil.
+// trackWrites wraps w to store the time of each successful write in last and mark the streamer as
+// having written. A nil w stays nil.
 func (l *LogStreamer) trackWrites(w io.Writer, last *atomic.Int64) io.Writer {
 	if w == nil {
 		return nil
 	}
-	return &trackedWriter{w: w, last: last}
+	return &trackedWriter{w: w, last: last, wrote: &l.wrote}
 }
 
 type trackedWriter struct {
-	w    io.Writer
-	last *atomic.Int64
+	w     io.Writer
+	last  *atomic.Int64
+	wrote *atomic.Bool
 }
 
 func (t *trackedWriter) Write(p []byte) (int, error) {
@@ -158,6 +167,7 @@ func (t *trackedWriter) Write(p []byte) (int, error) {
 	n, err := t.w.Write(p)
 	if err == nil {
 		t.last.Store(now)
+		t.wrote.Store(true)
 	}
 	return n, err
 }
@@ -194,9 +204,22 @@ func (l *LogStreamer) exit() {
 }
 
 // LastWrite returns unix seconds of the last line written, or Since if nothing was written, or zero
-// if neither. Call it after Wait or Close returns.
+// if neither. It is final once Wait or Close returns.
 func (l *LogStreamer) LastWrite() int64 {
 	return l.lastWrite.Load()
+}
+
+// Wrote tells whether the stream has written a line
+func (l *LogStreamer) Wrote() bool {
+	return l.wrote.Load()
+}
+
+// WaitExit waits up to timeout for the stream goroutine to exit, returning as soon as it does
+func (l *LogStreamer) WaitExit(timeout time.Duration) {
+	select {
+	case <-l.done:
+	case <-time.After(timeout):
+	}
 }
 
 // Exited tells, without blocking, whether the stream goroutine has exited, as Wait would see it.

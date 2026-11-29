@@ -319,10 +319,16 @@ func TestTrackWrites(t *testing.T) {
 	assert.Equal(t, "line\n", buf.String())
 	assert.GreaterOrEqual(t, last.Load(), before)
 
+	l := &LogStreamer{}
 	last.Store(1)
-	_, err = (&LogStreamer{}).trackWrites(failingWriter{}, &last).Write([]byte("lost\n"))
+	_, err = l.trackWrites(failingWriter{}, &last).Write([]byte("lost\n"))
 	require.Error(t, err)
 	assert.Equal(t, int64(1), last.Load(), "a failed write should not move the reopen point past the lost line")
+	assert.False(t, l.Wrote(), "a failed write is not a written line")
+
+	_, err = l.trackWrites(buf, &last).Write([]byte("line\n"))
+	require.NoError(t, err)
+	assert.True(t, l.Wrote())
 
 	assert.Nil(t, (&LogStreamer{}).trackWrites(nil, &last))
 }
@@ -486,6 +492,31 @@ func TestLogStreamer_Exited(t *testing.T) {
 	})
 }
 
+func TestLogStreamer_WaitExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ended := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
+			time.Sleep(100 * time.Millisecond)
+			return nil
+		}}
+		l := (&LogStreamer{ContainerID: "test_id", ContainerName: "test_name", DockerClient: ended}).Go(t.Context())
+		start := time.Now()
+		l.WaitExit(time.Second)
+		assert.Equal(t, 100*time.Millisecond, time.Since(start), "returns once the stream ends")
+		assert.True(t, l.Exited())
+
+		following := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
+			<-opts.Context.Done()
+			return opts.Context.Err()
+		}}
+		l = (&LogStreamer{ContainerID: "test_id", ContainerName: "test_name", DockerClient: following}).Go(t.Context())
+		start = time.Now()
+		l.WaitExit(time.Second)
+		assert.Equal(t, time.Second, time.Since(start), "gives up after the timeout")
+		assert.False(t, l.Exited())
+		l.Close()
+	})
+}
+
 func TestLogStreamer_ContextReleasedAfterExit(t *testing.T) {
 	mock := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
 		return nil // the daemon ends the stream, the container stopped
@@ -508,6 +539,20 @@ func TestLogStreamer_ExitReleasesContextAfterDone(t *testing.T) {
 	assert.True(t, exitedAtCancel, "the context is released only after the stream goroutine is marked exited")
 }
 
+func TestLogStreamer_LastWriteBeforeStreamStarts(t *testing.T) {
+	block := make(chan struct{})
+	mock := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
+		<-block
+		return nil
+	}}
+	l := &LogStreamer{ContainerID: "test_id", ContainerName: "test_name", DockerClient: mock, Since: 1700000000}
+	l.Go(t.Context())
+	assert.EqualValues(t, 1700000000, l.LastWrite(), "Since is the point from Go on")
+	assert.False(t, l.Wrote())
+	close(block)
+	l.Wait()
+}
+
 func TestLogStreamer_StartsFromSince(t *testing.T) {
 	mock := &mocks.LogClientMock{LogsFunc: func(opts docker.LogsOptions) error {
 		<-opts.Context.Done()
@@ -518,7 +563,7 @@ func TestLogStreamer_StartsFromSince(t *testing.T) {
 	require.Eventually(t, func() bool { return len(mock.LogsCalls()) == 1 }, 5*time.Second, time.Millisecond)
 	l.Close()
 	opts := mock.LogsCalls()[0].LogsOptions
-	assert.Empty(t, opts.Tail, "a stream started from Since reads no tail")
+	assert.Equal(t, "5000", opts.Tail, "a stream started from Since caps how far back the daemon reads")
 	assert.EqualValues(t, 1700000000, opts.Since)
 }
 
