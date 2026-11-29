@@ -141,7 +141,9 @@ func (e *EventNotif) activate(client DockerClient) {
 	}
 
 	upStatuses := []string{"start", "restart"}
-	downStatuses := []string{"die", "destroy", "stop", "pause"}
+	// pause is not a stop: a paused container keeps its log stream open, and nothing would
+	// reattach it, since unpause is not a start either
+	downStatuses := []string{"die", "destroy", "stop"}
 
 	for dockerEvent := range dockerEventsCh {
 		if dockerEvent.Type != "container" {

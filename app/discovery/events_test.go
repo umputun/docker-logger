@@ -378,7 +378,6 @@ func TestActivateAllContainerStatuses(t *testing.T) {
 		{"die", false},
 		{"destroy", false},
 		{"stop", false},
-		{"pause", false},
 	}
 
 	for _, tt := range tests {
@@ -390,6 +389,23 @@ func TestActivateAllContainerStatuses(t *testing.T) {
 		received := <-events.Channel()
 		assert.Equal(t, tt.expected, received.Status, "status %s should map to %v", tt.status, tt.expected)
 	}
+}
+
+func TestActivatePauseKeepsStream(t *testing.T) {
+	mock, getEventsCh := makeListenerMock()
+	events, err := NewEventNotif(mock, EventNotifOpts{})
+	require.NoError(t, err)
+	eventsCh := getEventsCh()
+
+	for _, status := range []string{"pause", "unpause", "start"} {
+		ev := &dockerclient.APIEvents{Type: "container", Status: status}
+		ev.Actor.Attributes = map[string]string{"name": "c1"}
+		ev.Actor.ID = "id_" + status
+		eventsCh <- ev
+	}
+
+	received := <-events.Channel()
+	assert.Equal(t, "id_start", received.ContainerID, "pause and unpause leave the stream as it is")
 }
 
 func TestActivateTimestamp(t *testing.T) {
