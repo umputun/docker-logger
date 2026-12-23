@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -107,6 +108,10 @@ func main() {
 }
 
 func do(ctx context.Context, opts *cliOpts) error {
+	// an empty env var, like EXCLUDE= passed by a compose file, comes from the flags parser as one empty name
+	opts.Includes = dropEmpty(opts.Includes)
+	opts.Excludes = dropEmpty(opts.Excludes)
+
 	if opts.Includes != nil && opts.IncludesPattern != "" {
 		return errors.New("only single option Includes/IncludesPattern are allowed")
 	}
@@ -155,6 +160,15 @@ func do(ctx context.Context, opts *cliOpts) error {
 	}
 
 	return runEventLoop(ctx, opts, events.Channel(), events.Err(), client)
+}
+
+// dropEmpty removes empty names from the list and returns nil if none is left, so an unset list stays unset
+func dropEmpty(names []string) []string {
+	res := slices.DeleteFunc(slices.Clone(names), func(s string) bool { return s == "" })
+	if len(res) == 0 {
+		return nil
+	}
+	return res
 }
 
 func runEventLoop(ctx context.Context, opts *cliOpts, eventsCh <-chan discovery.Event,

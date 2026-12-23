@@ -15,6 +15,7 @@ import (
 	"time"
 
 	docker "github.com/fsouza/go-dockerclient"
+	"github.com/jessevdk/go-flags"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -83,6 +84,45 @@ func Test_doValidation(t *testing.T) {
 			err := do(t.Context(), &tt.opts)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.err)
+		})
+	}
+}
+
+func Test_doEmptyNameListEnv(t *testing.T) {
+	// compose files commonly pass an unset variable as an empty one, which has to mean "not set"
+	tests := []struct {
+		name string
+		env  map[string]string
+		err  string
+	}{
+		{name: "empty exclude with include pattern",
+			env: map[string]string{"EXCLUDE": "", "INCLUDE_PATTERN": "foo.*"},
+			err: "failed to make docker client"},
+		{name: "empty include with exclude pattern",
+			env: map[string]string{"INCLUDE": "", "EXCLUDE_PATTERN": "bar.*"},
+			err: "failed to make docker client"},
+		{name: "empty include and exclude",
+			env: map[string]string{"INCLUDE": "", "EXCLUDE": ""},
+			err: "failed to make docker client"},
+		{name: "empty exclude with real include",
+			env: map[string]string{"EXCLUDE": "", "INCLUDE": "foo"},
+			err: "failed to make docker client"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			var opts cliOpts
+			_, err := flags.NewParser(&opts, flags.Default).ParseArgs([]string{"--files", "--docker=invalid-scheme://host"})
+			require.NoError(t, err)
+
+			err = do(t.Context(), &opts)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.err)
+			assert.NotContains(t, opts.Includes, "")
+			assert.NotContains(t, opts.Excludes, "")
 		})
 	}
 }
