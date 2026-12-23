@@ -160,13 +160,13 @@ func do(ctx context.Context, opts *cliOpts) error {
 	return runEventLoop(ctx, opts, events.Channel(), events.Err(), client)
 }
 
-// splitNames splits comma-separated names and drops the empty ones, it returns nil if none is left.
+// splitNames splits comma-separated names, trims spaces and drops the empty ones, it returns nil if none is left.
 // the flags parser splits env values only, and passes an empty env var, like EXCLUDE=, as one empty name.
 func splitNames(values []string) []string {
 	var res []string
 	for _, value := range values {
 		for name := range strings.SplitSeq(value, ",") {
-			if name != "" {
+			if name = strings.TrimSpace(name); name != "" {
 				res = append(res, name)
 			}
 		}

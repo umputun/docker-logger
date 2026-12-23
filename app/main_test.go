@@ -137,6 +137,7 @@ func Test_filterOptsParsing(t *testing.T) {
 		{name: "comma in exclude pattern env", env: map[string]string{"EXCLUDE_PATTERN": "^web[0-9]{1,3}$"},
 			want: cliOpts{ExcludesPattern: "^web[0-9]{1,3}$"}},
 		{name: "names in include env", env: map[string]string{"INCLUDE": ",foo,,bar,"}, want: cliOpts{Includes: []string{"foo", "bar"}}},
+		{name: "spaces around names", env: map[string]string{"EXCLUDE": "foo, bar , "}, want: cliOpts{Excludes: []string{"foo", "bar"}}},
 		{name: "names in include flag", args: []string{"--include=foo,bar"}, want: cliOpts{Includes: []string{"foo", "bar"}}},
 		{name: "names in exclude flag", args: []string{"--exclude=foo,bar"}, want: cliOpts{Excludes: []string{"foo", "bar"}}},
 		{name: "repeated flag", args: []string{"--include=foo", "--include=bar,baz"},
