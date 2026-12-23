@@ -44,6 +44,56 @@ func Test_Do(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func Test_unsetEmptyEnv(t *testing.T) {
+	defaults := cliOpts{DockerHost: "unix:///var/run/docker.sock", SyslogHost: "127.0.0.1:514", SyslogPrefix: "docker/",
+		MaxFileSize: 10, MaxFilesCount: 5, MaxFilesAge: 30, FilesLocation: "logs"}
+	tests := []struct {
+		name string
+		env  map[string]string
+		args []string
+		want func(o *cliOpts)
+	}{
+		{name: "nothing set", want: func(*cliOpts) {}},
+		{name: "empty on/off options stay off",
+			env:  map[string]string{"LOG_SYSLOG": "", "LOG_FILES": "", "MIX_ERR": "", "JSON": "", "DEBUG": ""},
+			want: func(*cliOpts) {}},
+		{name: "empty numbers keep defaults",
+			env:  map[string]string{"MAX_SIZE": "", "MAX_FILES": "", "MAX_AGE": ""},
+			want: func(*cliOpts) {}},
+		{name: "real values are used",
+			env:  map[string]string{"LOG_FILES": "true", "JSON": "false", "MAX_SIZE": "50"},
+			want: func(o *cliOpts) { o.EnableFiles, o.MaxFileSize = true, 50 }},
+		{name: "empty text value is kept",
+			env:  map[string]string{"SYSLOG_PREFIX": ""},
+			want: func(o *cliOpts) { o.SyslogPrefix = "" }},
+		{name: "flags win over empty values",
+			env:  map[string]string{"LOG_FILES": "", "MAX_AGE": ""},
+			args: []string{"--files", "--max-age=7"},
+			want: func(o *cliOpts) { o.EnableFiles, o.MaxFilesAge = true, 7 }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, opt := range flags.NewParser(&cliOpts{}, flags.None).Groups()[0].Options() {
+				t.Setenv(opt.EnvDefaultKey, "") // registers the restore of the original value
+				require.NoError(t, os.Unsetenv(opt.EnvDefaultKey))
+			}
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			want := defaults
+			tt.want(&want)
+
+			var opts cliOpts
+			parser := flags.NewParser(&opts, flags.None)
+			require.NoError(t, unsetEmptyEnv(parser))
+			_, err := parser.ParseArgs(tt.args)
+			require.NoError(t, err)
+			assert.Equal(t, want, opts)
+		})
+	}
+}
+
 func Test_doValidation(t *testing.T) {
 	tests := []struct {
 		name string

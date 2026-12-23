@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"reflect"
 	"strings"
 	"syscall"
 	"time"
@@ -85,7 +86,12 @@ func main() {
 	fmt.Printf("docker-logger %s\n", revision)
 
 	var opts cliOpts
-	if _, err := flags.Parse(&opts); err != nil {
+	parser := flags.NewParser(&opts, flags.Default)
+	if err := unsetEmptyEnv(parser); err != nil {
+		log.Printf("[ERROR] failed, %v", err)
+		os.Exit(1)
+	}
+	if _, err := parser.Parse(); err != nil {
 		os.Exit(1)
 	}
 	setupLog(opts.Dbg)
@@ -104,6 +110,28 @@ func main() {
 		log.Printf("[ERROR] failed, %v", err)
 		os.Exit(1)
 	}
+}
+
+// unsetEmptyEnv unsets the empty env vars of boolean and integer options. a compose file passes a variable
+// without a value as an empty one, which the parser reads as true for a boolean and rejects for an integer.
+// text options keep theirs, as an empty prefix is a valid value.
+func unsetEmptyEnv(parser *flags.Parser) error {
+	for _, group := range parser.Groups() {
+		for _, opt := range group.Options() {
+			kind := opt.Field().Type.Kind()
+			if kind != reflect.Bool && kind != reflect.Int {
+				continue
+			}
+			key := opt.EnvKeyWithNamespace()
+			if val, ok := os.LookupEnv(key); !ok || val != "" {
+				continue
+			}
+			if err := os.Unsetenv(key); err != nil {
+				return errors.Wrapf(err, "failed to unset empty %s", key)
+			}
+		}
+	}
+	return nil
 }
 
 func do(ctx context.Context, opts *cliOpts) error {
