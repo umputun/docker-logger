@@ -111,9 +111,7 @@ func Test_doEmptyNameListEnv(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for k, v := range tt.env {
-				t.Setenv(k, v)
-			}
+			setFilterEnv(t, tt.env)
 			var opts cliOpts
 			_, err := flags.NewParser(&opts, flags.Default).ParseArgs([]string{"--files", "--docker=invalid-scheme://host"})
 			require.NoError(t, err)
@@ -124,6 +122,53 @@ func Test_doEmptyNameListEnv(t *testing.T) {
 			assert.NotContains(t, opts.Includes, "")
 			assert.NotContains(t, opts.Excludes, "")
 		})
+	}
+}
+
+func Test_filterOptsParsing(t *testing.T) {
+	tests := []struct {
+		name string
+		env  map[string]string
+		args []string
+		want cliOpts
+	}{
+		{name: "comma in include pattern env", env: map[string]string{"INCLUDE_PATTERN": "^web[0-9]{1,3}$"},
+			want: cliOpts{IncludesPattern: "^web[0-9]{1,3}$"}},
+		{name: "comma in exclude pattern env", env: map[string]string{"EXCLUDE_PATTERN": "^web[0-9]{1,3}$"},
+			want: cliOpts{ExcludesPattern: "^web[0-9]{1,3}$"}},
+		{name: "names in include env", env: map[string]string{"INCLUDE": ",foo,,bar,"}, want: cliOpts{Includes: []string{"foo", "bar"}}},
+		{name: "names in include flag", args: []string{"--include=foo,bar"}, want: cliOpts{Includes: []string{"foo", "bar"}}},
+		{name: "names in exclude flag", args: []string{"--exclude=foo,bar"}, want: cliOpts{Excludes: []string{"foo", "bar"}}},
+		{name: "repeated flag", args: []string{"--include=foo", "--include=bar,baz"},
+			want: cliOpts{Includes: []string{"foo", "bar", "baz"}}},
+		{name: "empty flag", args: []string{"--include=", "--exclude=foo"}, want: cliOpts{Excludes: []string{"foo"}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setFilterEnv(t, tt.env)
+			var opts cliOpts
+			args := append([]string{"--files", "--docker=invalid-scheme://host"}, tt.args...)
+			_, err := flags.NewParser(&opts, flags.None).ParseArgs(args)
+			require.NoError(t, err)
+
+			require.ErrorContains(t, do(t.Context(), &opts), "failed to make docker client")
+			got := cliOpts{Includes: opts.Includes, Excludes: opts.Excludes,
+				IncludesPattern: opts.IncludesPattern, ExcludesPattern: opts.ExcludesPattern}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// setFilterEnv sets the filter env vars to env and unsets the ones it leaves out for the test's duration
+func setFilterEnv(t *testing.T, env map[string]string) {
+	t.Helper()
+	for _, k := range []string{"INCLUDE", "EXCLUDE", "INCLUDE_PATTERN", "EXCLUDE_PATTERN"} {
+		v, ok := env[k]
+		t.Setenv(k, v)
+		if !ok {
+			require.NoError(t, os.Unsetenv(k))
+		}
 	}
 }
 

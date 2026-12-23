@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -38,8 +37,8 @@ type cliOpts struct {
 
 	Excludes        []string `short:"x" long:"exclude" env:"EXCLUDE" env-delim:"," description:"excluded container names"`
 	Includes        []string `short:"i" long:"include" env:"INCLUDE" env-delim:"," description:"included container names"`
-	IncludesPattern string   `short:"p" long:"include-pattern" env:"INCLUDE_PATTERN" env-delim:"," description:"included container names regex pattern"`
-	ExcludesPattern string   `short:"e" long:"exclude-pattern" env:"EXCLUDE_PATTERN" env-delim:"," description:"excluded container names regex pattern"`
+	IncludesPattern string   `short:"p" long:"include-pattern" env:"INCLUDE_PATTERN" description:"included container names regex pattern"`
+	ExcludesPattern string   `short:"e" long:"exclude-pattern" env:"EXCLUDE_PATTERN" description:"excluded container names regex pattern"`
 	ExtJSON         bool     `short:"j" long:"json" env:"JSON" description:"wrap message with JSON envelope"`
 	Dbg             bool     `long:"dbg" env:"DEBUG" description:"debug mode"`
 }
@@ -108,9 +107,8 @@ func main() {
 }
 
 func do(ctx context.Context, opts *cliOpts) error {
-	// an empty env var, like EXCLUDE= passed by a compose file, comes from the flags parser as one empty name
-	opts.Includes = dropEmpty(opts.Includes)
-	opts.Excludes = dropEmpty(opts.Excludes)
+	opts.Includes = splitNames(opts.Includes)
+	opts.Excludes = splitNames(opts.Excludes)
 
 	if opts.Includes != nil && opts.IncludesPattern != "" {
 		return errors.New("only single option Includes/IncludesPattern are allowed")
@@ -162,11 +160,16 @@ func do(ctx context.Context, opts *cliOpts) error {
 	return runEventLoop(ctx, opts, events.Channel(), events.Err(), client)
 }
 
-// dropEmpty removes empty names from the list and returns nil if none is left, so an unset list stays unset
-func dropEmpty(names []string) []string {
-	res := slices.DeleteFunc(slices.Clone(names), func(s string) bool { return s == "" })
-	if len(res) == 0 {
-		return nil
+// splitNames splits comma-separated names and drops the empty ones, it returns nil if none is left.
+// the flags parser splits env values only, and passes an empty env var, like EXCLUDE=, as one empty name.
+func splitNames(values []string) []string {
+	var res []string
+	for _, value := range values {
+		for name := range strings.SplitSeq(value, ",") {
+			if name != "" {
+				res = append(res, name)
+			}
+		}
 	}
 	return res
 }
